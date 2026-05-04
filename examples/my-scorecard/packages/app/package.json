@@ -1,0 +1,37 @@
+{
+  "name": "app",
+  "version": "0.0.0",
+  "private": true,
+  "backstage": {
+    "role": "frontend"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/redhat-developer/rhdh-plugins",
+    "directory": "workspaces/my-scorecard/packages/app"
+  },
+  "scripts": {
+    "start": "backstage-cli package start",
+    "build": "backstage-cli package build",
+    "clean": "backstage-cli package clean"
+  },
+  "dependencies": {
+    "@backstage/cli": "^0.36.0",
+    "@backstage/core-components": "^0.18.8",
+    "@backstage/core-plugin-api": "^1.12.4",
+    "@backstage/frontend-defaults": "^0.5.0",
+    "@backstage/frontend-plugin-api": "^0.15.1",
+    "@backstage/plugin-app-react": "^0.2.1",
+    "@backstage/plugin-catalog": "^2.0.1",
+    "@backstage/plugin-user-settings": "^0.9.1",
+    "@backstage/ui": "^0.13.2",
+    "@mui/icons-material": "^5.18.0",
+    "@red-hat-developer-hub/backstage-plugin-my-scorecard": "workspace:^",
+    "@red-hat-developer-hub/backstage-plugin-theme": "^0.13.0",
+    "react": "^18.0.2",
+    "react-dom": "^18.0.2"
+  },
+  "devDependencies": {
+    "@types/react": "^18"
+  }
+}

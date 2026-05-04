@@ -1,0 +1,1222 @@
+---
+description: Backstage plugin architecture patterns — NFS, legacy, RBAC, data fetching, backend, i18n, app-config, and changesets. Apply when creating or modifying plugin structure, API clients, routes, permissions, or translations.
+globs:
+  - workspaces/*/plugins/*/src/alpha/**
+  - workspaces/*/plugins/*/src/plugin.ts
+  - workspaces/*/plugins/*/src/routes.ts
+  - workspaces/*/plugins/*/src/index.ts
+  - workspaces/*/plugins/*/src/api/**
+  - workspaces/*/plugins/*/src/hooks/**
+  - workspaces/*/plugins/*/src/translations/**
+  - workspaces/*/plugins/*-backend/src/**/*.ts
+  - workspaces/*/plugins/*-common/src/**/*.ts
+  - workspaces/*/packages/app*/src/**/*.tsx
+  - workspaces/*/packages/app*/src/**/*.ts
+  - workspaces/*/.changeset/**
+  - workspaces/*/app-config*.yaml
+---
+
+# Backstage Plugin Architecture Patterns
+
+## NFS vs Legacy: When to Use Which
+
+| Scenario | Use NFS (`alpha/`) | Use Legacy (`plugin.ts`) | Both |
+|---|---|---|---|
+| New standalone page plugin | Yes | No | — |
+| New entity page tab plugin | Yes | Yes | Yes — for backward compatibility |
+| Existing plugin with `Router.tsx` | Keep as-is | Yes | Add NFS `alpha/` as a secondary export |
+| Development app (`packages/app`) | `createApp` from `@backstage/frontend-defaults` | `createApp` from `@backstage/app-defaults` | — |
+
+For **new plugins**, prefer NFS-only unless you need to support legacy Backstage hosts.
+
+## Frontend Plugin File Structure
+
+```
+plugins/<name>/src/
+├── plugin.ts          # Legacy: createPlugin, route refs, API factories, __experimentalTranslations
+├── routes.ts          # createRouteRef / createSubRouteRef (shared by legacy + NFS)
+├── index.ts           # Public exports + ClassNameGenerator setup
+├── alpha/             # NFS extensions
+│   ├── index.tsx      # createFrontendPlugin entry point (default export)
+│   └── extensions/    # Individual NFS blueprints
+│       ├── page.tsx   # PageBlueprint for each route
+│       ├── api.ts     # ApiBlueprint for API factory
+│       └── createPage.tsx  # Additional PageBlueprints for sub-routes
+├── api/               # API clients and refs
+│   ├── types.ts       # API interface
+│   └── MyClient.ts    # Implementation using fetchApi + discoveryApi
+├── components/        # UI components (one folder per feature)
+│   ├── MyPage/
+│   │   ├── MyPage.tsx
+│   │   └── MyPage.test.tsx
+│   └── Common/
+│       ├── CardWrapper.tsx
+│       └── PermissionRequiredState.tsx
+├── hooks/
+│   ├── useTranslation.ts     # Plugin-scoped useTranslationRef wrapper
+│   ├── useMyData.ts          # useQuery / useAsync data hook
+│   └── useMyPermission.ts    # usePermission wrapper
+├── utils/
+├── translations/
+│   ├── ref.ts         # createTranslationRef + default messages
+│   ├── index.ts       # createTranslationResource + locale imports
+│   ├── de.ts          # German (createTranslationMessages)
+│   ├── es.ts, fr.ts, it.ts, ja.ts
+│   └── ...
+└── images/            # SVGs, PNGs for empty states
+```
+
+## New Frontend System (NFS) Plugin Setup
+
+### Route refs (src/routes.ts)
+
+**CRITICAL**: Never name a route ref variable the same as the `createRouteRef` function import — this causes `Cannot access 'createRouteRef' before initialization` at runtime due to variable shadowing.
+
+```tsx
+import { createRouteRef } from '@backstage/core-plugin-api';
+
+export const rootRouteRef = createRouteRef({
+  id: 'my-plugin',
+});
+
+// CORRECT: descriptive name that won't shadow the imported function
+export const createItemRouteRef = createRouteRef({
+  id: 'my-plugin-create',
+});
+
+// WRONG — this shadows the `createRouteRef` import and causes a runtime error:
+// export const createRouteRef = createRouteRef({ id: 'my-plugin-create' });
+```
+
+### PageBlueprint (src/alpha/extensions/page.tsx)
+
+Each page route gets its own `PageBlueprint`. **CRITICAL**: Use `path`, NOT `defaultPath` — using `defaultPath` causes `EXTENSION_OUTPUT_MISSING: missing required extension data output 'core.routing.path'` at startup.
+
+```tsx
+import { PageBlueprint } from '@backstage/frontend-plugin-api';
+import { rootRouteRef } from '../../routes';
+
+export const myPluginPage = PageBlueprint.make({
+  params: {
+    path: '/my-plugin',          // CORRECT — use "path"
+    // defaultPath: '/my-plugin', // WRONG — causes EXTENSION_OUTPUT_MISSING error
+    routeRef: rootRouteRef,
+    loader: () =>
+      import('../../components/MyPage/MyPage').then(m => <m.MyPage />),
+  },
+});
+```
+
+For additional sub-routes (e.g., create/edit pages), create separate PageBlueprint files:
+
+```tsx
+import { PageBlueprint } from '@backstage/frontend-plugin-api';
+import { createItemRouteRef } from '../../routes';
+
+export const myPluginCreatePage = PageBlueprint.make({
+  name: 'create',
+  params: {
+    path: '/my-plugin/create',
+    routeRef: createItemRouteRef,
+    loader: () =>
+      import('../../components/CreatePage/CreatePage').then(m => <m.CreatePage />),
+  },
+});
+```
+
+### ApiBlueprint (src/alpha/extensions/api.ts)
+
+In NFS, use `discoveryApiRef` and `fetchApiRef` from `@backstage/frontend-plugin-api`, not `@backstage/core-plugin-api`:
+
+```tsx
+import {
+  ApiBlueprint,
+  createApiFactory,
+  discoveryApiRef,
+  fetchApiRef,
+} from '@backstage/frontend-plugin-api';
+import { myPluginApiRef, MyPluginApiClient } from '../../api/MyClient';
+
+export const myPluginApi = ApiBlueprint.make({
+  params: defineParams =>
+    defineParams(
+      createApiFactory({
+        api: myPluginApiRef,
+        deps: { fetchApi: fetchApiRef, discoveryApi: discoveryApiRef },
+        factory: ({ fetchApi, discoveryApi }) =>
+          new MyPluginApiClient({ fetchApi, discoveryApi }),
+      }),
+    ),
+});
+```
+
+### NavItemBlueprint
+
+**CRITICAL**: Define `NavItemBlueprint` inside the plugin's alpha/index.tsx, NOT in a separate app module. It must reference the actual RouteRef object, not a string:
+
+```tsx
+import { NavItemBlueprint } from '@backstage/frontend-plugin-api';
+import MyIcon from '@mui/icons-material/MyIcon';
+import { rootRouteRef } from '../routes';
+
+const myPluginNavItem = NavItemBlueprint.make({
+  params: {
+    routeRef: rootRouteRef,   // CORRECT: pass the RouteRef object
+    // routeRef: 'my-plugin', // WRONG: string refs cause "Unexpectedly resolved to a non-route ref" error
+    title: 'My Plugin',
+    icon: MyIcon,
+  },
+});
+```
+
+### Plugin definition (src/alpha/index.tsx)
+
+MUST be a default export so the app can import it as `import myPlugin from '...plugin-name/alpha'`:
+
+```tsx
+import { createFrontendPlugin, NavItemBlueprint } from '@backstage/frontend-plugin-api';
+import MyIcon from '@mui/icons-material/MyIcon';
+import { rootRouteRef, createItemRouteRef } from '../routes';
+import { myPluginApi } from './extensions/api';
+import { myPluginPage } from './extensions/page';
+import { myPluginCreatePage } from './extensions/createPage';
+
+const myPluginNavItem = NavItemBlueprint.make({
+  params: {
+    routeRef: rootRouteRef,
+    title: 'My Plugin',
+    icon: MyIcon,
+  },
+});
+
+export default createFrontendPlugin({
+  pluginId: 'my-plugin',
+  extensions: [
+    myPluginApi,
+    myPluginPage,
+    myPluginCreatePage,
+    myPluginNavItem,
+  ],
+  routes: {
+    root: rootRouteRef,
+    create: createItemRouteRef,
+  },
+});
+```
+
+### Plugin package.json — `/alpha` subpath exports
+
+The frontend plugin's `package.json` MUST expose the `/alpha` subpath and include packaging metadata:
+
+```json
+{
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./alpha": "./src/alpha/index.tsx",
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "alpha": ["src/alpha/index.tsx"],
+      "package.json": ["package.json"]
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "dist/index.esm.js",
+    "types": "dist/index.d.ts",
+    "alpha": {
+      "types": "dist/alpha.d.ts",
+      "default": "dist/alpha.esm.js"
+    }
+  },
+  "files": ["dist"]
+}
+```
+
+Key points:
+- `sideEffects: false` enables tree-shaking for bundlers
+- `publishConfig.alpha` maps the `/alpha` subpath to built output in dist/
+- `files: ["dist"]` limits the published package to only the build output
+- Without `exports` + `typesVersions`, `import plugin from '@scope/backstage-plugin-name/alpha'` will fail with a module resolution error
+
+### Common / backend package.json packaging
+
+Both `-common` and `-backend` packages need `files` fields:
+
+```json
+// -common package
+{ "files": ["dist"] }
+
+// -backend package (includes migration files)
+{ "files": ["dist", "migrations"] }
+```
+
+### NFS App setup (packages/app/src/App.tsx)
+
+```tsx
+import { createApp } from '@backstage/frontend-defaults';
+import { rhdhThemeModule } from '@red-hat-developer-hub/backstage-plugin-theme/alpha';
+import myPlugin from '@scope/backstage-plugin-my-plugin/alpha';
+import { signInModule } from './modules/signIn';
+
+const app = createApp({
+  features: [
+    rhdhThemeModule,
+    myPlugin,        // Plugin default export from alpha
+    signInModule,
+  ],
+});
+
+export default app.createRoot();
+```
+
+### SignIn module for NFS
+
+**CRITICAL**: `SignInPageBlueprint` comes from `@backstage/plugin-app-react`, NOT from `@backstage/frontend-plugin-api`. Using the wrong package causes `ESModulesLinkingWarning: export 'SignInPageBlueprint' not found`.
+
+The correct package version is `@backstage/plugin-app-react: "^0.2.1"` — do NOT use `^1.0.0`.
+
+```tsx
+// packages/app/src/modules/signIn/index.ts
+import { createFrontendModule } from '@backstage/frontend-plugin-api';
+import { SignInPageBlueprint } from '@backstage/plugin-app-react';
+
+export const signInModule = createFrontendModule({
+  pluginId: 'app',
+  extensions: [
+    SignInPageBlueprint.make({
+      params: {
+        loader: () =>
+          import('./SignInPageComponent').then(m => m.SignInPageComponent),
+      },
+    }),
+  ],
+});
+```
+
+```tsx
+// packages/app/src/modules/signIn/SignInPageComponent.tsx
+import { SignInPage } from '@backstage/core-components';
+import type { ComponentProps } from 'react';
+
+type SignInPageProps = ComponentProps<typeof SignInPage>;
+
+export const SignInPageComponent = (props: SignInPageProps) => (
+  <SignInPage {...props} auto providers={['guest']} />
+);
+```
+
+## RBAC / Permissions
+
+### Permission definitions (plugins/<name>-common/src/permissions.ts)
+
+Basic permission (no resource scoping):
+
+```tsx
+import { createPermission } from '@backstage/plugin-permission-common';
+
+export const myPluginReadPermission = createPermission({
+  name: 'my-plugin.data.read',
+  attributes: { action: 'read' },
+});
+
+export const myPluginCreatePermission = createPermission({
+  name: 'my-plugin.data.create',
+  attributes: { action: 'create' },
+});
+
+export const myPluginPermissions = [myPluginReadPermission, myPluginCreatePermission];
+```
+
+Resource-scoped permission (for conditional/filtered access):
+
+```tsx
+import { createPermission, type ResourcePermission } from '@backstage/plugin-permission-common';
+
+export const RESOURCE_TYPE_MY_ENTITY = 'my-entity';
+
+export type MyEntityPermission = ResourcePermission<typeof RESOURCE_TYPE_MY_ENTITY>;
+
+export const myEntityReadPermission = createPermission({
+  name: 'my-plugin.entity.read',
+  attributes: { action: 'read' },
+  resourceType: RESOURCE_TYPE_MY_ENTITY,
+});
+```
+
+### Frontend permission checking
+
+```tsx
+import { usePermission } from '@backstage/plugin-permission-react';
+import { myPluginReadPermission } from '@red-hat-developer-hub/backstage-plugin-my-plugin-common';
+
+const MyPage = () => {
+  const { loading, allowed } = usePermission({
+    permission: myPluginReadPermission,
+  });
+
+  if (loading) return <Progress />;
+
+  if (!allowed) {
+    return (
+      <Content>
+        <PermissionRequiredState />
+      </Content>
+    );
+  }
+
+  return <Content>{/* authorized content */}</Content>;
+};
+```
+
+Wrap permission checking in a custom hook for reuse:
+
+```tsx
+export const useMyPluginReadPermission = () => {
+  const result = usePermission({ permission: myPluginReadPermission });
+  return { loading: result.loading, allowed: result.allowed };
+};
+```
+
+### `RequirePermission` for route-level gating
+
+```tsx
+import { RequirePermission } from '@backstage/plugin-permission-react';
+
+<RequirePermission
+  permission={myPluginReadPermission}
+  errorPage={<PermissionRequiredState />}
+>
+  <MyProtectedContent />
+</RequirePermission>
+```
+
+### Backend permission enforcement
+
+```tsx
+import { createPermissionIntegrationRouter } from '@backstage/plugin-permission-node';
+import { AuthorizeResult } from '@backstage/plugin-permission-common';
+import { NotAllowedError } from '@backstage/errors';
+
+const permissionIntegrationRouter = createPermissionIntegrationRouter({
+  permissions: myPluginPermissions,
+});
+router.use(permissionIntegrationRouter);
+
+const authorizeUser = async (req: Request): Promise<void> => {
+  const credentials = await httpAuth.credentials(req, { allow: ['user'] });
+  const decision = (
+    await permissions.authorize(
+      [{ permission: myPluginReadPermission }],
+      { credentials },
+    )
+  )[0];
+  if (decision.result === AuthorizeResult.DENY) {
+    throw new NotAllowedError('Unauthorized');
+  }
+};
+```
+
+For resource permissions with conditional decisions:
+
+```tsx
+import { AuthorizeResult } from '@backstage/plugin-permission-common';
+
+const authorizeConditional = async (credentials, permission) => {
+  let decision;
+  if (permission.type === 'resource') {
+    decision = (await permissions.authorizeConditional([{ permission }], { credentials }))[0];
+  } else {
+    decision = (await permissions.authorize([{ permission }], { credentials }))[0];
+  }
+  if (decision.result === AuthorizeResult.DENY) {
+    throw new NotAllowedError();
+  }
+  return {
+    decision,
+    conditions: decision.result === AuthorizeResult.CONDITIONAL ? decision.conditions : undefined,
+  };
+};
+```
+
+### RBAC policy CSV format (for documentation/examples)
+
+```csv
+g, user:default/guest, role:default/my-plugin-viewer
+p, role:default/my-plugin-viewer, my-plugin.data.read, read, allow
+p, role:default/my-plugin-viewer, catalog-entity, read, allow
+```
+
+## Data Fetching
+
+### API client pattern
+
+```tsx
+import { createApiRef } from '@backstage/core-plugin-api';
+import type { FetchApi, DiscoveryApi } from '@backstage/core-plugin-api';
+import { ResponseError } from '@backstage/errors';
+
+export const myPluginApiRef = createApiRef<MyPluginApi>({
+  id: 'plugin.my-plugin',
+});
+
+export class MyPluginApiClient implements MyPluginApi {
+  private readonly fetchApi: FetchApi;
+  private readonly discoveryApi: DiscoveryApi;
+
+  constructor(options: { fetchApi: FetchApi; discoveryApi: DiscoveryApi }) {
+    this.fetchApi = options.fetchApi;
+    this.discoveryApi = options.discoveryApi;
+  }
+
+  private async getBaseUrl(): Promise<string> {
+    return await this.discoveryApi.getBaseUrl('my-plugin');
+  }
+
+  async getData(id: string): Promise<MyData> {
+    const baseUrl = await this.getBaseUrl();
+    const response = await this.fetchApi.fetch(`${baseUrl}/data/${id}`);
+    if (!response.ok) {
+      throw await ResponseError.fromResponse(response);
+    }
+    return response.json();
+  }
+}
+```
+
+Register in legacy `plugin.ts`:
+
+```tsx
+import { createApiFactory, fetchApiRef, discoveryApiRef } from '@backstage/core-plugin-api';
+
+apis: [
+  createApiFactory({
+    api: myPluginApiRef,
+    deps: { fetchApi: fetchApiRef, discoveryApi: discoveryApiRef },
+    factory: ({ fetchApi, discoveryApi }) =>
+      new MyPluginApiClient({ fetchApi, discoveryApi }),
+  }),
+],
+```
+
+### react-query (preferred for new plugins)
+
+Data fetching hook with `useQuery`:
+
+```tsx
+import { useQuery, type UseQueryResult } from '@tanstack/react-query';
+import { useApi } from '@backstage/core-plugin-api';
+import { myPluginApiRef } from '../api';
+
+export const useMyData = (id: string): UseQueryResult<MyData, Error> => {
+  const api = useApi(myPluginApiRef);
+  return useQuery({
+    queryKey: ['my-plugin', 'data', id],
+    queryFn: () => api.getData(id),
+    staleTime: 5 * 60 * 1000,
+    refetchOnWindowFocus: false,
+  });
+};
+```
+
+Mutations:
+
+```tsx
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+
+export const useCreateItem = () => {
+  const api = useApi(myPluginApiRef);
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (data: CreateItemRequest) => api.createItem(data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['my-plugin'] });
+    },
+  });
+};
+```
+
+### useAsync / useAsyncRetry (existing pattern in many plugins)
+
+```tsx
+import useAsync from 'react-use/lib/useAsync';
+import { useApi } from '@backstage/core-plugin-api';
+
+export const useMyData = () => {
+  const api = useApi(myPluginApiRef);
+  const { loading, error, value } = useAsync(async () => {
+    return await api.getData();
+  }, [api]);
+  return { loading, error, data: value };
+};
+```
+
+### Query key conventions
+
+```
+['plugin-id', 'resource-type', ...identifiers]
+['my-plugin', 'data', entityId]
+['my-plugin', 'list', { page, size, search }]
+```
+
+### Polling
+
+```tsx
+useQuery({
+  queryKey: ['my-plugin', 'status'],
+  queryFn: () => api.getStatus(),
+  refetchInterval: 60000,
+  refetchOnWindowFocus: false,
+});
+```
+
+## Backend Plugin Pattern
+
+### Plugin entry point (plugins/<name>-backend/src/plugin.ts)
+
+```tsx
+import { createBackendPlugin, coreServices } from '@backstage/backend-plugin-api';
+import { catalogServiceRef } from '@backstage/plugin-catalog-node/alpha';
+import { createRouter } from './service/router';
+import { migrate } from './database/migration';
+
+export const myPlugin = createBackendPlugin({
+  pluginId: 'my-plugin',
+  register(env) {
+    env.registerInit({
+      deps: {
+        config: coreServices.rootConfig,
+        database: coreServices.database,
+        httpRouter: coreServices.httpRouter,
+        httpAuth: coreServices.httpAuth,
+        logger: coreServices.logger,
+        permissions: coreServices.permissions,
+        auth: coreServices.auth,
+        catalog: catalogServiceRef,
+      },
+      async init({ config, database, httpRouter, httpAuth, logger, permissions, auth, catalog }) {
+        await migrate(database);
+
+        httpRouter.use(
+          await createRouter({ config, httpAuth, logger, permissions, auth, catalog, database }),
+        );
+
+        httpRouter.addAuthPolicy({
+          path: '/health',
+          allow: 'unauthenticated',
+        });
+      },
+    });
+  },
+});
+```
+
+### Router (plugins/<name>-backend/src/service/router.ts)
+
+**CRITICAL**: `express-promise-router` uses a default export, NOT a named export.
+
+```tsx
+import Router from 'express-promise-router';
+import express from 'express';
+import { createPermissionIntegrationRouter } from '@backstage/plugin-permission-node';
+import { AuthorizeResult } from '@backstage/plugin-permission-common';
+import { NotAllowedError, InputError, NotFoundError } from '@backstage/errors';
+import type { HttpAuthService, PermissionsService, LoggerService } from '@backstage/backend-plugin-api';
+
+export async function createRouter(options: RouterOptions): Promise<express.Router> {
+  const { httpAuth, permissions, logger } = options;
+  const router = Router();
+  router.use(express.json());
+
+  const permissionIntegrationRouter = createPermissionIntegrationRouter({
+    permissions: myPluginPermissions,
+  });
+  router.use(permissionIntegrationRouter);
+
+  const authorizeUser = async (req: express.Request): Promise<void> => {
+    const credentials = await httpAuth.credentials(req, { allow: ['user'] });
+    const decision = (
+      await permissions.authorize(
+        [{ permission: myPluginReadPermission }],
+        { credentials },
+      )
+    )[0];
+    if (decision.result === AuthorizeResult.DENY) {
+      throw new NotAllowedError('Unauthorized');
+    }
+  };
+
+  router.get('/data', async (req, res) => {
+    await authorizeUser(req);
+    const data = await myService.getData();
+    res.json(data);
+  });
+
+  router.get('/health', (_, res) => {
+    res.json({ status: 'ok' });
+  });
+
+  return router;
+}
+```
+
+### Database migration (plugins/<name>-backend/src/database/migration.ts)
+
+```tsx
+import { resolvePackagePath } from '@backstage/backend-plugin-api';
+import type { DatabaseService } from '@backstage/backend-plugin-api';
+
+const migrationsDir = resolvePackagePath(
+  '@red-hat-developer-hub/backstage-plugin-my-plugin-backend',
+  'migrations',
+);
+
+export async function migrate(databaseManager: DatabaseService) {
+  const knex = await databaseManager.getClient();
+  if (!databaseManager.migrations?.skip) {
+    await knex.migrate.latest({ directory: migrationsDir });
+  }
+}
+```
+
+### Database access class
+
+```tsx
+import type { Knex } from 'knex';
+
+export class DatabaseMyEntities {
+  private readonly tableName = 'my_entities';
+
+  constructor(private readonly dbClient: Knex) {}
+
+  async getById(id: string): Promise<MyEntity | undefined> {
+    return this.dbClient(this.tableName).where({ id }).first();
+  }
+
+  async create(entity: MyEntityCreate): Promise<void> {
+    await this.dbClient(this.tableName).insert(entity);
+  }
+}
+```
+
+### Backend file structure
+
+```
+plugins/<name>-backend/
+├── src/
+│   ├── plugin.ts            # createBackendPlugin, deps, init
+│   ├── index.ts             # Re-export plugin
+│   ├── service/
+│   │   └── router.ts        # Express router, auth, permission checks
+│   ├── database/
+│   │   ├── migration.ts     # Knex migrate.latest
+│   │   └── DatabaseMyEntities.ts  # Knex query class
+│   └── permissions/
+│       ├── rules.ts         # createPermissionRule (if resource-scoped)
+│       └── permissionUtils.ts  # authorize/authorizeConditional helpers
+├── migrations/
+│   └── 20250101_init.js     # Knex migration files
+└── package.json             # backstage.role: "backend-plugin"
+```
+
+### Common `-common` package structure
+
+```
+plugins/<name>-common/
+├── src/
+│   ├── index.ts             # Public exports
+│   ├── permissions.ts       # createPermission definitions
+│   └── types.ts             # Shared TypeScript types
+└── package.json             # backstage.role: "common-library"
+```
+
+## Internationalization (i18n)
+
+Every user-facing string MUST go through the translation system. Never hardcode UI text.
+
+### Translation ref (src/translations/ref.ts)
+
+```tsx
+import { createTranslationRef } from '@backstage/core-plugin-api/alpha';
+
+export const myPluginMessages = {
+  page: {
+    title: 'My Plugin',
+  },
+  permission: {
+    title: 'Permission required',
+    description: 'Contact your administrator to get the {{permission}} permission.',
+  },
+  errors: {
+    notFound: 'Resource not found',
+  },
+  thresholds: {
+    entities_one: '{{count}} entity',
+    entities_other: '{{count}} entities',
+  },
+};
+
+export const myPluginTranslationRef = createTranslationRef({
+  id: 'plugin.my-plugin',
+  messages: myPluginMessages,
+});
+```
+
+### Translation resource with locale files (src/translations/index.ts)
+
+```tsx
+import { createTranslationResource } from '@backstage/core-plugin-api/alpha';
+import { myPluginTranslationRef } from './ref';
+
+export const myPluginTranslations = createTranslationResource({
+  ref: myPluginTranslationRef,
+  translations: {
+    de: () => import('./de'),
+    es: () => import('./es'),
+    fr: () => import('./fr'),
+    it: () => import('./it'),
+    ja: () => import('./ja'),
+  },
+});
+
+export { myPluginTranslationRef };
+```
+
+### Per-locale file (src/translations/de.ts)
+
+Locale files use flat dot-path keys with `createTranslationMessages`:
+
+```tsx
+import { createTranslationMessages } from '@backstage/core-plugin-api/alpha';
+import { myPluginTranslationRef } from './ref';
+
+const myPluginTranslationDe = createTranslationMessages({
+  ref: myPluginTranslationRef,
+  messages: {
+    'page.title': 'Mein Plugin',
+    'permission.title': 'Berechtigung erforderlich',
+    'permission.description': 'Wenden Sie sich an Ihren Administrator, um die Berechtigung {{permission}} zu erhalten.',
+  },
+});
+
+export default myPluginTranslationDe;
+```
+
+### Plugin-scoped useTranslation hook (src/hooks/useTranslation.ts)
+
+```tsx
+import { useTranslationRef, TranslationFunction } from '@backstage/core-plugin-api/alpha';
+import { myPluginTranslationRef } from '../translations';
+
+export const useTranslation = (): {
+  t: TranslationFunction<typeof myPluginTranslationRef.T>;
+} => useTranslationRef(myPluginTranslationRef);
+```
+
+### Using translations in components
+
+```tsx
+const { t } = useTranslation();
+
+// Simple key
+<Typography>{t('page.title')}</Typography>
+
+// With interpolation ({{placeholder}} in message)
+<Typography>{t('permission.description', { permission: 'scorecard.metric.read' })}</Typography>
+
+// Pluralization (_one / _other suffixes in messages)
+<Typography>{t('thresholds.entities', { count: totalEntities })}</Typography>
+```
+
+### Wiring translations into legacy plugin (src/plugin.ts)
+
+**CRITICAL**: The `resources` array must contain the `TranslationResource` object (`myPluginTranslations`), NOT the `TranslationRef` (`myPluginTranslationRef`). Using the ref causes `TypeError: Cannot read properties of undefined (reading '$$type')` at runtime because `I18nextTranslationApi` expects a resource with a `$$type` property.
+
+```tsx
+import { myPluginTranslations } from './translations';
+
+export const myPlugin = createPlugin({
+  id: 'my-plugin',
+  routes: { root: rootRouteRef },
+  __experimentalTranslations: {
+    availableLanguages: ['en', 'de', 'es', 'fr', 'it', 'ja'],
+    resources: [myPluginTranslations],  // CORRECT: TranslationResource
+    // resources: [myPluginTranslationRef],  // WRONG: TranslationRef causes $$type TypeError
+  },
+  apis: [/* ... */],
+} as any);
+```
+
+### NFS alpha translation module
+
+For NFS, translations are registered as a `TranslationBlueprint` extension in a separate `createFrontendModule` targeting the `app` plugin.
+
+**CRITICAL**: `TranslationBlueprint` comes from `@backstage/plugin-app-react`, NOT from `@backstage/frontend-plugin-api`. Using the wrong package causes the blueprint to be undefined at runtime.
+
+The translation module can be defined directly in `src/alpha/index.tsx` alongside the plugin (no need for a separate file):
+
+```tsx
+// At the bottom of src/alpha/index.tsx
+import {
+  createFrontendModule,
+} from '@backstage/frontend-plugin-api';
+import { TranslationBlueprint } from '@backstage/plugin-app-react';
+import { myPluginTranslations } from '../translations';
+
+const myPluginTranslation = TranslationBlueprint.make({
+  params: { resource: myPluginTranslations },
+});
+
+export const myPluginTranslationsModule = createFrontendModule({
+  pluginId: 'app',
+  extensions: [myPluginTranslation],
+});
+```
+
+**CRITICAL**: Also re-export the `TranslationResource` from `alpha/index.tsx` so the legacy app can import it from the `/alpha` subpath:
+
+```tsx
+export { myPluginTranslations } from '../translations';
+```
+
+This allows `packages/app-legacy/src/App.tsx` to do:
+```tsx
+import { myPluginTranslations } from '@scope/backstage-plugin-my-plugin/alpha';
+```
+
+Then in the NFS app:
+
+```tsx
+import myPlugin, { myPluginTranslationsModule } from '@scope/backstage-plugin-my-plugin/alpha';
+
+const app = createApp({
+  features: [myPlugin, myPluginTranslationsModule],
+});
+```
+
+## Legacy App Setup (packages/app-legacy/src/App.tsx)
+
+**CRITICAL**: The legacy app MUST include a sidebar `Root` component wrapping the routes. Without it, the app renders routes without any navigation — the user sees a bare page with no way to navigate.
+
+### Root sidebar component (packages/app-legacy/src/components/Root/Root.tsx)
+
+Every legacy app needs a `Root` component that provides the sidebar navigation using Backstage's `SidebarPage`, `Sidebar`, `SidebarGroup`, and `SidebarItem` components:
+
+```tsx
+import { type PropsWithChildren } from 'react';
+import MyPluginIcon from '@material-ui/icons/Assessment';
+import CategoryIcon from '@material-ui/icons/Category';
+import MenuIcon from '@material-ui/icons/Menu';
+import {
+  Settings as SidebarSettings,
+  UserSettingsSignInAvatar,
+} from '@backstage/plugin-user-settings';
+import {
+  Sidebar,
+  SidebarDivider,
+  SidebarGroup,
+  SidebarItem,
+  SidebarPage,
+  SidebarSpace,
+} from '@backstage/core-components';
+
+export const Root = ({ children }: PropsWithChildren<{}>) => (
+  <SidebarPage>
+    <Sidebar>
+      <SidebarDivider />
+      <SidebarGroup label="Menu" icon={<MenuIcon />}>
+        <SidebarItem icon={MyPluginIcon} to="my-plugin" text="My Plugin" />
+        <SidebarItem icon={CategoryIcon} to="catalog" text="Catalog" />
+      </SidebarGroup>
+      <SidebarSpace />
+      <SidebarDivider />
+      <SidebarGroup
+        label="Settings"
+        icon={<UserSettingsSignInAvatar />}
+        to="/settings"
+      >
+        <SidebarSettings />
+      </SidebarGroup>
+    </Sidebar>
+    {children}
+  </SidebarPage>
+);
+```
+
+Re-export from `index.ts`: `export { Root } from './Root';`
+
+### Legacy App.tsx structure
+
+**CRITICAL**: The default `"/"` route should `<Navigate>` to the plugin's main page, NOT render `CatalogIndexPage`. Otherwise the user lands on the catalog with no way to reach the plugin. Wrap `{routes}` in `<Root>` for the sidebar.
+
+```tsx
+import React from 'react';
+import { Navigate, Route } from 'react-router-dom';
+import { CatalogIndexPage } from '@backstage/plugin-catalog';
+import { UserSettingsPage } from '@backstage/plugin-user-settings';
+import { AlertDisplay, OAuthRequestDialog, SignInPage } from '@backstage/core-components';
+import { createApp } from '@backstage/app-defaults';
+import { AppRouter, FlatRoutes } from '@backstage/core-app-api';
+import { getThemes } from '@red-hat-developer-hub/backstage-plugin-theme';
+import { MyPluginPage, CreatePage } from '@scope/backstage-plugin-my-plugin';
+import { myPluginTranslations } from '@scope/backstage-plugin-my-plugin/alpha';
+import { Root } from './components/Root';
+
+const app = createApp({
+  themes: getThemes(),
+  __experimentalTranslations: {
+    availableLanguages: ['en', 'de', 'es', 'fr', 'it', 'ja'],
+    resources: [myPluginTranslations],
+  },
+  components: {
+    SignInPage: props => <SignInPage {...props} auto providers={['guest']} />,
+  },
+} as any);
+
+const routes = (
+  <FlatRoutes>
+    <Route path="/" element={<Navigate to="/my-plugin" />} />
+    <Route path="/my-plugin" element={<MyPluginPage />} />
+    <Route path="/my-plugin/create" element={<CreatePage />} />
+    <Route path="/catalog" element={<CatalogIndexPage />} />
+    <Route path="/settings" element={<UserSettingsPage />} />
+  </FlatRoutes>
+);
+
+export default app.createRoot(
+  <>
+    <AlertDisplay />
+    <OAuthRequestDialog />
+    <AppRouter>
+      <Root>{routes}</Root>
+    </AppRouter>
+  </>,
+);
+```
+
+Key points:
+- `<Root>{routes}</Root>` wraps `FlatRoutes` to provide the sidebar
+- `<Navigate to="/my-plugin" />` on `"/"` sends users to the plugin page by default
+- `myPluginTranslations` (TranslationResource) is imported from the plugin's `/alpha` subpath
+- `as any` cast on `createApp` options is needed because `__experimentalTranslations` is not in the public types
+
+## app-config.yaml
+
+### Minimal config for a new workspace with backend + permissions
+
+```yaml
+app:
+  title: My Plugin
+  baseUrl: http://localhost:3000
+  packages: all
+  extensions:
+    - api:app/app-language:
+        config:
+          availableLanguages: ['en', 'de', 'fr', 'it', 'es', 'ja']
+          defaultLanguage: 'en'
+
+organization:
+  name: My Company
+
+backend:
+  auth:
+    dangerouslyDisableDefaultAuthPolicy: true
+    keys:
+      - secret: 'dev-secret'
+  baseUrl: http://localhost:7007
+  listen:
+    port: 7007
+  csp:
+    connect-src: ["'self'", 'http:', 'https:']
+  cors:
+    origin: http://localhost:3000
+    methods: [GET, HEAD, PATCH, POST, PUT, DELETE]
+    credentials: true
+  database:
+    client: better-sqlite3
+    connection: ':memory:'
+
+auth:
+  providers:
+    guest: {}
+
+catalog:
+  import:
+    entityFilename: catalog-info.yaml
+    pullRequestBranchName: backstage-integration
+  rules:
+    - allow: [Component, System, Group, Resource, Location, Template, API]
+  locations:
+    - type: file
+      target: ../../examples/entities.yaml
+      rules:
+        - allow: [Component, User, Group]
+
+permission:
+  enabled: true
+  rbac:
+    pluginsWithPermission:
+      - catalog
+      - permission
+      - my-plugin              # your plugin's pluginId
+    policies-csv-file: ../../examples/rbac-policies.csv
+    admin:
+      users:
+        - name: user:development/guest
+```
+
+Key points:
+- `backend.database.client: better-sqlite3` with `connection: ':memory:'` for local dev
+- `permission.rbac.pluginsWithPermission` must include your plugin's `pluginId`
+- `backend.auth.dangerouslyDisableDefaultAuthPolicy: true` for local dev only
+
+## Changesets
+
+This repo uses `@changesets/cli` for version management. Every PR that changes published packages needs a changeset.
+
+### Creating a changeset
+
+```bash
+cd workspaces/my-plugin
+npx changeset
+```
+
+Select affected packages, choose bump type (`patch`/`minor`/`major`), and write a summary.
+
+### Changeset config (`.changeset/config.json`)
+
+```json
+{
+  "$schema": "https://unpkg.com/@changesets/config@3.0.0/schema.json",
+  "changelog": "@changesets/cli/changelog",
+  "commit": false,
+  "fixed": [
+    [
+      "@red-hat-developer-hub/backstage-plugin-my-plugin",
+      "@red-hat-developer-hub/backstage-plugin-my-plugin-backend",
+      "@red-hat-developer-hub/backstage-plugin-my-plugin-common"
+    ]
+  ],
+  "linked": [],
+  "access": "public",
+  "baseBranch": "main",
+  "updateInternalDependencies": "patch",
+  "privatePackages": {
+    "tag": false,
+    "version": false
+  }
+}
+```
+
+The `fixed` array ensures all packages in the plugin group are versioned together.
+
+### Changeset file format
+
+```markdown
+---
+'@red-hat-developer-hub/backstage-plugin-my-plugin': minor
+'@red-hat-developer-hub/backstage-plugin-my-plugin-backend': minor
+'@red-hat-developer-hub/backstage-plugin-my-plugin-common': minor
+---
+
+Description of the change
+```
+
+## Shell Commands: Directory Creation
+
+**CRITICAL**: When creating plugin directory structures with `mkdir -p`, NEVER use shell brace expansion in a single command (e.g., `mkdir -p plugins/{my-plugin/{src/{alpha,components}}}`) — this creates literal directories named `{src`, `{alpha,components}`, etc.
+
+Instead, use separate `mkdir -p` commands or list each path explicitly:
+
+```bash
+# CORRECT: explicit paths
+mkdir -p plugins/my-plugin/src/alpha/extensions
+mkdir -p plugins/my-plugin/src/components/MyPage
+mkdir -p plugins/my-plugin/src/api
+mkdir -p plugins/my-plugin/src/hooks
+mkdir -p plugins/my-plugin/src/translations
+
+# WRONG: brace expansion can create literal {curly-brace} directories
+mkdir -p plugins/{my-plugin/{src/{alpha/extensions,components/MyPage,api,hooks,translations}}}
+```
+
+## Database: Seeding Dummy Data for Development
+
+For in-memory databases (`better-sqlite3` with `connection: ':memory:'`), seed data is lost on every restart. Add an idempotent seed function after migration to provide realistic development data:
+
+```tsx
+// In database/migration.ts — called after knex.migrate.latest()
+async function seedDummyData(knex: Knex) {
+  const existing = await knex('my_table').count('* as cnt').first();
+  if (existing && Number(existing.cnt) > 0) {
+    return; // Idempotent: skip if data already exists
+  }
+  const now = new Date().toISOString();
+  await knex('my_table').insert([
+    { id: 'item-001', name: 'Example Item', /* ... */ created_at: now, updated_at: now },
+  ]);
+}
+```
+
+**CRITICAL**: When implementing a Figma design, dummy/seed data MUST match the exact data shown in the Figma design (names, descriptions, values) — do not invent new data.
+
+## Checklist: New Plugin from Figma Design
+
+When creating a complete new plugin from a Figma design, ensure:
+
+### Packages
+- [ ] **`-common` package**: Permission definitions (`createPermission`), shared types
+- [ ] **`-backend` package**: `createBackendPlugin`, Express router (`import Router from 'express-promise-router'` — default import), DB migration, permission integration router
+
+### Frontend (Legacy System)
+- [ ] **Frontend plugin.ts**: `createPlugin` with routes, API factory, `__experimentalTranslations`
+- [ ] **Frontend index.ts**: Public exports + `ClassNameGenerator.configure`
+- [ ] **API client**: Class using `fetchApi` + `discoveryApi`, with `ResponseError.fromResponse` for error handling
+- [ ] **Data hooks**: `useQuery` (or `useAsync`) wrapping API client methods
+- [ ] **Permission hook**: `usePermission` wrapper for the plugin's read permission
+- [ ] **PermissionRequiredState**: Custom component with translated text + docs link
+
+### Frontend (New Frontend System / NFS)
+- [ ] **`src/routes.ts`**: Route refs with descriptive names (never shadow `createRouteRef` import)
+- [ ] **`src/alpha/index.tsx`**: `createFrontendPlugin` with default export, all extensions + routes
+- [ ] **`src/alpha/extensions/page.tsx`**: `PageBlueprint` per route — use `path` NOT `defaultPath`
+- [ ] **`src/alpha/extensions/api.ts`**: `ApiBlueprint` with `createApiFactory` (imports from `@backstage/frontend-plugin-api`)
+- [ ] **`NavItemBlueprint`**: Defined inside `alpha/index.tsx`, pass actual RouteRef object (not string)
+- [ ] **`package.json`**: `/alpha` subpath in `exports`, `typesVersions`, and `publishConfig.alpha`; `sideEffects: false`; `files: ["dist"]`
+- [ ] **NFS App (`packages/app/src/App.tsx`)**: `createApp` from `@backstage/frontend-defaults`, plugin in `features` array
+- [ ] **SignIn module**: `SignInPageBlueprint` from `@backstage/plugin-app-react` (NOT `@backstage/frontend-plugin-api`), version `^0.2.1`
+
+### Translations
+- [ ] **Translations**: `ref.ts` + `index.ts` + locale files (de, es, fr, it, ja) + `useTranslation` hook
+- [ ] **NFS translation module**: `TranslationBlueprint` from `@backstage/plugin-app-react` (NOT `@backstage/frontend-plugin-api`) + export from `alpha/index.tsx` + register in App.tsx `features`
+- [ ] **Legacy `availableLanguages`**: Must list all 6 locales: `['en', 'de', 'es', 'fr', 'it', 'ja']` in `plugin.ts`
+- [ ] **All UI text** goes through `t()` — zero hardcoded user-facing strings
+
+### Error / Loading
+- [ ] **Error handling**: `ResponseErrorPanel` for API errors, `NotAllowedError` detection for permission denial
+- [ ] **Loading states**: `CircularProgress` or `Progress` while data/permissions load
+
+### MUI v5 Gotchas
+- [ ] **TextField adornments**: Use `InputProps` (not `slotProps` — that's MUI v6+)
+- [ ] **Class name prefix**: `ClassNameGenerator.configure` with `v5-` prefix in `src/index.ts`
+- [ ] **Per-component imports**: `import Box from '@mui/material/Box'` (not barrel `import { Box } from '@mui/material'`)
+
+### Packaging
+- [ ] **Frontend `package.json`**: `sideEffects: false`, `publishConfig.alpha` with types + default, `files: ["dist"]`
+- [ ] **Common `package.json`**: `files: ["dist"]`
+- [ ] **Backend `package.json`**: `files: ["dist", "migrations"]`
+- [ ] **No dead code**: Remove any unused modules (e.g., orphaned nav.ts, unused route modules)
+
+### Legacy App
+- [ ] **Root sidebar component**: `packages/app-legacy/src/components/Root/Root.tsx` with `SidebarPage`, `Sidebar`, plugin nav items
+- [ ] **App.tsx wraps routes in `<Root>`**: `<AppRouter><Root>{routes}</Root></AppRouter>` — never render `FlatRoutes` without sidebar
+- [ ] **Default route**: `<Navigate to="/my-plugin" />` on `"/"` — NOT `<CatalogIndexPage />`
+- [ ] **Translation import**: `myPluginTranslations` from `/alpha` subpath, passed to `resources` (NOT `myPluginTranslationRef`)
+
+### Config & Versioning
+- [ ] **`app-config.yaml`**: Database, auth, permissions with `pluginsWithPermission` including your pluginId
+- [ ] **RBAC policies CSV**: Document required permissions for operators
+- [ ] **Changeset**: `.changeset/config.json` with `fixed` group + changeset MD file before merging
+- [ ] **Seed data**: Dummy data matching Figma design exactly for in-memory dev databases

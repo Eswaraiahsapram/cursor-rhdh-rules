@@ -1,0 +1,59 @@
+app:
+  title: My Scorecard
+  baseUrl: http://localhost:3000
+  packages: all
+  extensions:
+    - api:app/app-language:
+        config:
+          availableLanguages: ['en', 'de', 'fr', 'it', 'es', 'ja']
+          defaultLanguage: 'en'
+
+organization:
+  name: My Company
+
+backend:
+  auth:
+    dangerouslyDisableDefaultAuthPolicy: true
+    keys:
+      - secret: 'dev-secret'
+  baseUrl: http://localhost:7007
+  listen:
+    port: 7007
+  csp:
+    connect-src: ["'self'", 'http:', 'https:']
+  cors:
+    origin: http://localhost:3000
+    methods: [GET, HEAD, PATCH, POST, PUT, DELETE]
+    credentials: true
+  database:
+    client: better-sqlite3
+    connection: ':memory:'
+
+auth:
+  providers:
+    guest:
+      userEntityRef: user:development/guest
+
+catalog:
+  import:
+    entityFilename: catalog-info.yaml
+    pullRequestBranchName: backstage-integration
+  rules:
+    - allow: [Component, System, Group, Resource, Location, Template, API]
+  locations:
+    - type: file
+      target: ../../examples/orgs/guest.yaml
+      rules:
+        - allow: [User, Group]
+
+permission:
+  enabled: false
+  rbac:
+    pluginsWithPermission:
+      - catalog
+      - permission
+      - my-scorecard
+    policies-csv-file: ../../examples/rbac-policies.csv
+    admin:
+      users:
+        - name: user:development/guest

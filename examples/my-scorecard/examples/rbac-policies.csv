@@ -1,0 +1,6 @@
+g, user:default/guest, role:default/my-scorecard-admin
+p, role:default/my-scorecard-admin, my-scorecard.scorecards.read, read, allow
+p, role:default/my-scorecard-admin, my-scorecard.scorecards.create, create, allow
+p, role:default/my-scorecard-admin, my-scorecard.scorecards.update, update, allow
+p, role:default/my-scorecard-admin, my-scorecard.scorecards.delete, delete, allow
+p, role:default/my-scorecard-admin, catalog-entity, read, allow

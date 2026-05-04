@@ -1,0 +1,13 @@
+app:
+  baseUrl: http://localhost:3004
+
+backend:
+  baseUrl: http://localhost:7011
+  listen:
+    port: 7011
+  cors:
+    origin: http://localhost:3004
+
+auth:
+  providers:
+    guest: {}
